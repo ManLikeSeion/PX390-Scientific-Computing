@@ -22,4 +22,11 @@ To compile a source file manually:
 gcc coursework\quiz2\quiz2q1.c -o build\quiz2q1.exe
 ```
 
+Workshop sources that use Intel oneMKL require oneMKL to be installed. On
+Windows, install it with `winget install --id Intel.oneMKL --exact`, then use
+the **Build with Intel oneMKL** task in VS Code. The task uses the standard
+oneAPI installation directory. Add the oneMKL `bin` and compiler `bin`
+directories to `PATH` so programs can find the runtime DLLs, then reopen VS
+Code or its terminal.
+
 Generated executables are intentionally excluded from version control.

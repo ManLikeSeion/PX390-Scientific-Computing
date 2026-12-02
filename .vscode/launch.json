@@ -7,6 +7,12 @@
             "request": "launch",
             "program": "${workspaceFolder}/build/${fileBasenameNoExtension}.exe",
             "cwd": "${workspaceFolder}",
+            "environment": [
+                {
+                    "name": "PATH",
+                    "value": "${env:ProgramFiles(x86)}/Intel/oneAPI/mkl/latest/bin;${env:PATH}"
+                }
+            ],
             "stopAtEntry": false,
             "externalConsole": false,
             "MIMode": "gdb",

@@ -3,7 +3,8 @@
         {
             "name": "Win32",
             "includePath": [
-                "${workspaceFolder}/**"
+                "${workspaceFolder}/**",
+                "${env:ProgramFiles(x86)}/Intel/oneAPI/mkl/latest/include"
             ],
             "defines": [
                 "_DEBUG",
