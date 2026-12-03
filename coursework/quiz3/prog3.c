@@ -1,4 +1,4 @@
-//This contains the band utility and the includes
+﻿//This contains the band utility and the includes
 #pragma region Band utility
 #include <limits.h>
 #include <math.h>
@@ -39,8 +39,17 @@ int init_band_mat(band_mat *bmat, long nbands_lower, long nbands_upper, long n_c
   bmat->array_inv = NULL;
   bmat->ipiv = NULL;
 
+  if ((size_t)n_columns > (size_t)-1 / (size_t)bmat->nbrows ||
+      (size_t)n_columns > (size_t)-1 / (size_t)bmat->nbrows_inv) {
+    return 0;
+  }
   matrix_count = (size_t)bmat->nbrows * (size_t)n_columns;
   solver_count = (size_t)bmat->nbrows_inv * (size_t)n_columns;
+  if (matrix_count > (size_t)-1 / sizeof(*bmat->array) ||
+      solver_count > (size_t)-1 / sizeof(*bmat->array_inv) ||
+      (size_t)n_columns > (size_t)-1 / sizeof(*bmat->ipiv)) {
+    return 0;
+  }
   bmat->array = calloc(matrix_count, sizeof(*bmat->array));
   bmat->array_inv = calloc(solver_count, sizeof(*bmat->array_inv));
   bmat->ipiv = malloc((size_t)n_columns * sizeof(*bmat->ipiv));
@@ -144,161 +153,263 @@ int printmat(band_mat *bmat) {
 #pragma endregion
 
 
-int calculator(double L, long int N, double dt, double tf, double td, double rho, double *T_j, double *f_j, double *g_j, double *t, double *x, double *u);
+int initialise_state(long int N, double L, const double *f_j, const double *g_j, double *t, double *x, double *u, double *v);
+int build_matrix(double L, long int N, double rho, const double *T_j, band_mat *A);
+int time_step(long int N, double h, band_mat *A, band_mat *B, double *u, double *v, double *u_next, double *rhs);
+int write_snapshot(FILE *output, long int N, double time, const double *x, const double *u);
 
 int main(void){
-    // ============================================================
-    // First, read in the input parameters and check they all exist
-    // ============================================================
+  // First, initialise every variable, pointer/array and matrix
     double L, dt, tf, td, rho;
     long int N;
+    int status = 1; //so we don't succeed in premature cleanups
+    FILE *input = NULL;
+    FILE *coefficients = NULL;
+    FILE *output = NULL;
+    double *T_j = NULL, *f_j = NULL, *g_j = NULL;
+    double *t = NULL, *x = NULL, *u = NULL, *v = NULL;
+    double *u_next = NULL, *rhs = NULL;
+    band_mat A = {0};
+    band_mat B = {0};
 
-    FILE *input = fopen("input.txt", "r");
-    if (input == NULL) {
-        perror("Could not open input.txt");
-        return 1;
+  // Slam the input into some of those variables
+    input = fopen("input.txt", "r");
+    if (input == NULL ||
+        fscanf(input, "%lf %ld %lf %lf %lf %lf", &L, &N, &dt, &tf, &td, &rho) != 6) {
+        fprintf(stderr, "Could not open input.txt or read its six parameters\n");
+        goto cleanup; // Thank god for cleanup
     }
-    if (fscanf(input, "%lf %ld %lf %lf %lf %lf",
-               &L, &N, &dt, &tf, &td, &rho) != 6) {
-        fprintf(stderr, "Failed to read all six parameters from input.txt\n");
-        fclose(input);
-        return 1;
+    fclose(input);
+    input = NULL; // cull input
+
+    if (N < 3 || N > INT_MAX ||
+        (size_t)N > (size_t)-1 / sizeof(double) ||
+        !isfinite(L) || L <= 0.0 ||
+        !isfinite(dt) || dt <= 0.0 ||
+        !isfinite(tf) || tf < 0.0 ||
+        !isfinite(td) || td <= 0.0 ||
+        !isfinite(rho) || rho <= 0.0) {
+        fprintf(stderr, "Input parameters are outside their valid ranges\n");
+        goto cleanup;
     }
 
-    if (N < 3) {
-        fprintf(stderr, "N must be at least 3\n");
-        return 1;
-    } // Simple check just in case, since the script was oddly specific
-
-    fclose(input); //and close the input file
-
-    // ============================================================
-    // Now, read in the coefficients, much like the above, just for arrays
-    // ============================================================
-
-    FILE *coefficients = fopen("coefficients.txt", "r");
+    coefficients = fopen("coefficients.txt", "r");
     if (coefficients == NULL) {
         perror("Could not open coefficients.txt");
-        return 1;
+        goto cleanup;
     }
 
-    double *T_j = malloc(N*sizeof(*T_j));
-    double *f_j = malloc(N*sizeof(*f_j));
-    double *g_j = malloc(N*sizeof(*g_j));
+    // all mallocs for the main function
+    T_j = malloc((size_t)N * sizeof(*T_j));
+    f_j = malloc((size_t)N * sizeof(*f_j));
+    g_j = malloc((size_t)N * sizeof(*g_j));
+    t = malloc((size_t)N * sizeof(*t));
+    x = malloc((size_t)N * sizeof(*x));
+    u = malloc((size_t)N * sizeof(*u));
+    v = malloc((size_t)N * sizeof(*v));
+    u_next = malloc((size_t)N * sizeof(*u_next));
+    rhs = malloc((size_t)N * sizeof(*rhs));
 
-    if (T_j == NULL || f_j == NULL || g_j == NULL) {
-        fprintf(stderr, "Failed to allocate coefficient arrays\n");
-        fclose(coefficients);
-        free(T_j);
-        free(f_j);
-        free(g_j);
-        return 1;
-    } // checks AGAIN
+  //error handling
+    if (T_j == NULL || f_j == NULL || g_j == NULL || t == NULL || x == NULL || u == NULL || v == NULL || u_next == NULL || rhs == NULL) {
+        fprintf(stderr, "Could not allocate the simulation arrays\n");
+        goto cleanup;
+    }
 
-    for (long int j = 0; j < N; j++) { // Iterating over each row this time
-        if (fscanf(coefficients, "%lf %lf %lf",
-                   &T_j[j], &f_j[j], &g_j[j]) != 3) {
+  // putting coefficients into the arrays using a loop this time
+    for (long int j = 0; j < N; j++) {
+        if (fscanf(coefficients, "%lf %lf %lf", &T_j[j], &f_j[j], &g_j[j]) != 3) {
             fprintf(stderr, "Failed to read coefficients for row %ld\n", j);
-            fclose(coefficients);
-            free(T_j);
-            free(f_j);
-            free(g_j);
-            return 1;
+            goto cleanup;
         }
     }
-
     fclose(coefficients);
+    coefficients = NULL;
 
-    // Define pointers to our arrays that we want to assign values to in our calculator.
-    double *t = malloc(N*sizeof(double));
-    double *x = malloc(N*sizeof(double));
-    double *u = malloc(N*sizeof(double));
-
-    if(t == NULL || x == NULL || u == NULL){
-        free(t);
-        free(x);
-        free(u);
-        free(T_j);
-        free(f_j);
-        free(g_j); //this is going to get very old very fast
-        perror("Could not assign result arrays\n");
-        return 1; 
+  // call the first function to make the initial grid
+    if (!initialise_state(N, L, f_j, g_j, t, x, u, v)) {
+        fprintf(stderr, "Could not initialise the grid state\n");
+        goto cleanup;
     }
 
-    // Give all the parameters to our function, which returns 0 for success, 1 for failure
-
-    int result = calculator(L, N, dt, tf, td, rho, T_j, f_j, g_j, t, x, u);
-
-    if(result == 1){
-        perror("Calculator errored, exiting");
-        free(T_j);
-        free(f_j);
-        free(g_j);
-        free(t);
-        free(x);
-        free(u);
-        return 1;
+    // make matrix A
+    if (!build_matrix(L, N, rho, T_j, &A)) {
+        fprintf(stderr, "Could not build the spatial matrix\n");
+        goto cleanup;
     }
 
-    // Next, print this all to an output file
+  // B is reused by time_step; it is refilled for each step length h
+    if (!init_band_mat(&B, 2, 1, N)) {
+        fprintf(stderr, "Could not allocate the solve matrix\n");
+        goto cleanup;
+    }
 
 
-    // Finally, free all memory
+    output = fopen("output.dat", "w");
+    if (output == NULL) {
+        perror("Could not open output.dat");
+        goto cleanup;
+    }
+
+    // Make sure we write the initial array to output.dat before stepping
+    if (!write_snapshot(output, N, 0.0, x, u)) {
+        fprintf(stderr, "Failed to write the initial output snapshot\n");
+        goto cleanup;
+    }
+
+    // Here, we start stepping
+    double current_time = 0.0;
+    double next_output = td;
+    while (current_time < tf) { // selects each requested output time
+      // For each requested output time, advance using steps no larger than dt.
+        double target_time = fmin(next_output, tf);
+        while (current_time < target_time) { // takes as many steps as it needs to make sure the last one lands
+            double remaining = target_time - current_time;
+            double h = fmin(dt, remaining);
+
+            if (!time_step(N, h, &A, &B, u, v, u_next, rhs)) {
+                fprintf(stderr, "Time step failed at t = %.16g\n", current_time); // mire than 10
+                goto cleanup;
+            }
+
+            if (h == remaining) {
+                current_time = target_time;
+            } else {
+                current_time += h;
+            }
+        }
+
+        if (!write_snapshot(output, N, target_time, x, u)) {
+            fprintf(stderr, "Failed to write output snapshot at t = %.16g\n",
+                    target_time);
+            goto cleanup;
+        }
+
+        if (target_time == tf) {
+            break;
+        }
+        next_output += td;
+    }
+
+    status = 0; // we finally succeed (after cleanup)
+
+  // SEI CERT C MEM12-C: https://cmu-sei.github.io/secure-coding-standards/sei-cert-c-coding-standard/recommendations/memory-management-mem/mem12-c/
+cleanup:
+    if (input != NULL) fclose(input);
+    if (coefficients != NULL) fclose(coefficients);
+    if (output != NULL) fclose(output);
+    finalise_band_mat(&B);
+    finalise_band_mat(&A);
     free(T_j);
     free(f_j);
     free(g_j);
     free(t);
     free(x);
     free(u);
-    return 0;
+    free(v);
+    free(u_next);
+    free(rhs);
+    return status;
 }
 
-int calculator(double L, long int N, double dt, double tf, double td, double rho, double *T_j, double *f_j, double *g_j, double *t, double *x, double *u){
-  // ======================================
-  // Set up the initial state of the arrays
-  // ======================================
-  double dx = L/(N-1);
-  int j;
-  double *v = malloc(N*sizeof(double)); // We also need a velocity array
-  if(v==NULL){
+// the first function to make the initial grid
+int initialise_state(long int N, double L, const double *f_j, const double *g_j, double *t, double *x, double *u, double *v){
+    double dx; // 'h'
+    if (N < 3 || f_j == NULL || g_j == NULL || t == NULL || x == NULL || u == NULL || v == NULL) {
+        return 0;
+    } // might be excessive, consider removing
+
+    dx = L / (N - 1); // as per the script recommendation
+    for (long int j = 0; j < N; j++) {
+        x[j] = j * dx;
+        u[j] = f_j[j];
+        v[j] = g_j[j];
+        t[j] = 0.0;
+    } //putting all the numbers in the grid
     return 1;
-  }
-  for(j = 0; j<N; j++){
-    x[j] = j*dx;
-    u[j] = f_j[j];
-    t[j] = 0;
-    v[j] = g_j[j];
-  }
+}
 
-  //=======================================
-  // Building the spatial operator
-  //=======================================
+// make matrix A
+int build_matrix(double L, long int N, double rho, const double *T_j, band_mat *A){
+    double dx;
+    if (N < 3 || L <= 0.0 || rho <= 0.0 || T_j == NULL || A == NULL) {
+        return 0;
+    }
+    if (!init_band_mat(A, 1, 1, N)) {
+        return 0;
+    } // once again might be overkill
 
-  band_mat A;
-  if (!init_band_mat(&A, 1, 1, N)) {
-    free(v);
+    dx = L / (N - 1);
+    for (long int j = 1; j < N - 1; j++) { // Use midpoints between j
+        double T_right = 0.5 * (T_j[j] + T_j[j + 1]);
+        double T_left = 0.5 * (T_j[j] + T_j[j - 1]);
+        double scale = 1.0 / (rho * dx * dx);
+
+        setv(A, j, j - 1, T_left * scale);
+        setv(A, j, j, -(T_left + T_right) * scale);
+        setv(A, j, j + 1, T_right * scale); //assigns each of them to the spot in the matrix
+    }
     return 1;
-  } // Another check woohoo
+}
 
-  for(j=1; j<N-1; j++){
-    // Find each of the derivative values necessary
-    double T_jph = (T_j[j] + T_j[j+1]) / 2;
-    double T_jmh = (T_j[j] + T_j[j-1]) / 2;
-    double G_jph = T_jph*(u[j+1]-u[j])/dx;
-    double G_jmh = T_jmh*(u[j]-u[j-1])/dx;
-    double G_x = (G_jph - G_jmh) /dx;
-    double u_tt = G_x/rho;
-    double scale = 1/(rho*dx*dx);
-    double left = T_jmh*scale;
-    double mid = -(T_jph+T_jmh)*scale;
-    double right = T_jph*scale;
+// Build matrix B, and start plug walkin (stepping forward in time)
+int time_step(long int N, double h, band_mat *A, band_mat *B, double *u, double *v, double *u_next, double *rhs){
 
-    // Put the relevant values in the matrix A
-    setv(&A, j, j-1, left);
-    setv(&A, j, j, mid);
-    setv(&A, j, j + 1, right);
+  double factor = h * h / 4.0; //For B = \delta_{j,k} - h^2/4 A
+  rhs[0] = 0.0; //rhs boundaries
+  rhs[N - 1] = 0.0;
+  setv(B, 0, 0 , 1.0); //top left is 1
+
+  // A loop to find the acceleration from A, build the new B for each iteration
+  for (long j = 1; j < N - 1; j++) {
+    // Find the acceleration for this grid point, so it can be 'rhs'ed
+    double acceleration =
+      getv(A, j, j - 1) * u[j - 1] +
+      getv(A, j, j)     * u[j] +
+      getv(A, j, j + 1) * u[j + 1];
+
+    // Building the 3 B entries
+    setv(B, j, j - 1, -factor * getv(A, j, j - 1));
+    setv(B, j, j, 1.0 - factor * getv(A, j, j));
+    setv(B, j, j + 1, -factor * getv(A, j, j + 1));
+
+    rhs[j] = u[j] + h * v[j] + (h * h / 4.0) * acceleration; // SUVAT
   }
 
-  free(v);
-  return 0;
+  // The lowest bottom right entries for the boundary condition from u_x(L) = 0
+  setv(B, N-1, N-3, 1.0);
+  setv(B, N-1, N-2, -4.0);
+  setv(B, N-1, N-1, 3.0);
+
+  if (solve_Ax_eq_b(B, u_next, rhs) != 0) { //Solve for the next displacement
+        return 0;  /* failure */
+    }
+
+  // Update velocity while u still has the old displacement
+    for (long j = 1; j < N - 1; j++) {
+        v[j] = 2.0 * (u_next[j] - u[j]) / h - v[j];
+    }
+
+  v[0] = 0.0;
+  v[N - 1] = (4.0 * v[N - 2] - v[N - 3]) / 3.0; //final boundaries
+
+  for (long j = 0; j < N; j++) {
+      u[j] = u_next[j]; // set old u, to new u!
+  }
+
+  return 1; // If we succeed
+}
+
+// Writing to the output.dat file hell yeah
+int write_snapshot(FILE *output, long int N, double time, const double *x, const double *u){
+    if (output == NULL || N <= 0 || x == NULL || u == NULL) {
+        return 0;
+    } // no point in quitting now
+
+    for (long int j = 0; j < N; j++) { //for the current instance,
+        if (fprintf(output, "%.16g %.16g %.16g\n", time, x[j], u[j]) < 0) { // today learned about write errors? cool I guess
+            return 0;
+        }
+    }
+    return 1;
 }
